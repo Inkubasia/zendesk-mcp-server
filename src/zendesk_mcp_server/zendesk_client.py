@@ -1,6 +1,7 @@
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import urllib.request
 import urllib.parse
 import base64
@@ -12,11 +13,28 @@ from zenpy.lib.api_objects import Comment
 from zenpy.lib.api_objects import Ticket as ZenpyTicket
 
 
+# Jira issue keys look like ABC-123: an uppercase project key, a hyphen, digits.
+# ASCII only: \d would also accept non-ASCII digits.
+_JIRA_ISSUE_KEY_RE = re.compile(r"([A-Z][A-Z0-9_]*)-[1-9][0-9]*")
+# Jira issue ids are positive integers.
+_JIRA_ISSUE_ID_RE = re.compile(r"[0-9]{1,18}")
+
+
 class ZendeskClient:
-    def __init__(self, subdomain: str, email: str, token: str):
+    def __init__(
+        self, subdomain: str, email: str, token: str,
+        jira_projects: Optional[str] = None,
+    ):
         """
         Initialize the Zendesk client using zenpy lib and direct API.
+
+        `jira_projects` is a comma-separated list of the Jira project keys that
+        link_jira_issue may link tickets to (e.g. "ABC,OPS"). When it is empty,
+        link_jira_issue refuses every call.
         """
+        self.jira_projects = frozenset(
+            p.strip().upper() for p in (jira_projects or "").split(",") if p.strip()
+        )
         self.client = Zenpy(
             subdomain=subdomain,
             email=email,
@@ -28,6 +46,9 @@ class ZendeskClient:
         self.email = email
         self.token = token
         self.base_url = f"https://{subdomain}.zendesk.com/api/v2"
+        # Creating and deleting Jira links is still under /api/services (only the
+        # list endpoint moved to /api/v2/jira/links), so it needs its own base.
+        self.services_url = f"https://{subdomain}.zendesk.com/api/services"
         # Create basic auth header
         credentials = f"{email}/token:{token}"
         encoded_credentials = base64.b64encode(credentials.encode()).decode('ascii')
@@ -1140,7 +1161,7 @@ class ZendeskClient:
                 req.add_header('Authorization', self.auth_header)
                 req.add_header('Content-Type', 'application/json')
 
-                with urllib.request.urlopen(req) as response:
+                with urllib.request.urlopen(req, timeout=30) as response:
                     data = json.loads(response.read().decode())
 
                 page = data.get('links') or []
@@ -1170,4 +1191,154 @@ class ZendeskClient:
             'ticket_id': ticket_id,
             'total': len(links),
             'links': links,
+        }
+
+    def link_jira_issue(
+        self, ticket_id: int, issue_key: str, issue_id: str
+    ) -> Dict[str, Any]:
+        """Associate an existing Jira issue with an existing Zendesk ticket.
+
+        Writes to the Zendesk Jira-integration link store only. This never calls
+        Jira, so it cannot modify the issue's description, summary, status or
+        assignee, and cannot touch Jira remote links.
+
+        `issue_id` (Jira's immutable numeric id) must be supplied by the caller:
+        resolving it from `issue_key` would require Jira credentials this server
+        deliberately does not hold. Zendesk does NOT verify that the issue
+        exists — a nonexistent key is stored as given — so the caller is
+        responsible for verifying the issue first.
+
+        Only issue keys in the projects named by `jira_projects` are accepted.
+        This is a guard on the key only, not a security boundary: Zendesk also
+        stores issue_id, and this server cannot confirm the id belongs to the
+        key, so an allowed key paired with another project's id is accepted.
+        The caller must look the id up in Jira itself.
+
+        Idempotent for calls made one after another: if the pair is already
+        linked, no request is sent and the existing link is returned with
+        created=False. Two calls at the same moment can both create a link.
+
+        If the ticket already has a link that matches only one of issue_key and
+        issue_id, the call raises: one of the two values is wrong, and this
+        server cannot ask Jira which.
+        """
+        issue_key = str(issue_key or "").strip()
+        issue_id = str(issue_id or "").strip()
+
+        # Check for ASCII before upper-casing: upper() turns some non-ASCII
+        # letters into ASCII ones.
+        key_match = issue_key.isascii() and _JIRA_ISSUE_KEY_RE.fullmatch(
+            issue_key.upper()
+        )
+        if not key_match:
+            raise ValueError(
+                f"'{issue_key}' is not a valid Jira issue key "
+                f"(expected a form like ABC-123)."
+            )
+        issue_key = issue_key.upper()
+        if not _JIRA_ISSUE_ID_RE.fullmatch(issue_id) or int(issue_id) == 0:
+            raise ValueError(
+                f"issue_id must be Jira's numeric issue id, got '{issue_id}'."
+            )
+        issue_id = str(int(issue_id))  # drop leading zeros
+        if not self.jira_projects:
+            raise ValueError(
+                "Linking is disabled: no Jira projects are allowed. Set "
+                "ZENDESK_JIRA_PROJECTS to a comma-separated list of project keys."
+            )
+        if key_match.group(1) not in self.jira_projects:
+            raise ValueError(
+                f"Jira project {key_match.group(1)} is not in the allowed projects "
+                f"({', '.join(sorted(self.jira_projects))})."
+            )
+
+        # list_jira_links confirms the ticket exists before reading its links.
+        # Keep only links that name this ticket, in case the filter is not
+        # applied. A link that names no ticket is dropped: treating it as this
+        # ticket's could report "already linked" when the ticket has no link.
+        links = [
+            link for link in self.list_jira_links(ticket_id)['links']
+            if str(link.get('ticket_id')) == str(ticket_id)
+        ]
+
+        def stored_id(link):
+            # Normalize a stored id the same way as the given one.
+            value = str(link.get('issue_id') or '').strip()
+            return str(int(value)) if _JIRA_ISSUE_ID_RE.fullmatch(value) else value
+
+        def stored_key(link):
+            return str(link.get('issue_key') or '').strip().upper()
+
+        # Look for an exact match in the whole list before looking for conflicts.
+        for link in links:
+            if stored_id(link) == issue_id and stored_key(link) == issue_key:
+                return {
+                    'created': False,
+                    'link_id': link.get('link_id'),
+                    'ticket_id': ticket_id,
+                    'issue_key': issue_key,
+                    'issue_id': issue_id,
+                    'message': (
+                        f"Ticket {ticket_id} is already linked to {issue_key}; "
+                        f"nothing changed."
+                    ),
+                }
+        for link in links:
+            if stored_id(link) == issue_id or stored_key(link) == issue_key:
+                raise ValueError(
+                    f"Ticket {ticket_id} already has a link to "
+                    f"{link.get('issue_key')} (issue id {link.get('issue_id')}), "
+                    f"which matches only part of the given {issue_key} (issue id "
+                    f"{issue_id}). One of the values is wrong, or the issue was "
+                    f"moved to a new key. Confirm the issue's key and numeric id "
+                    f"in Jira. Nothing changed. If the existing link is the wrong "
+                    f"one, remove it first: DELETE /api/services/jira/links/"
+                    f"{link.get('link_id')} (see the README)."
+                )
+
+        try:
+            response = _requests.post(
+                f"{self.services_url}/jira/links",
+                headers={
+                    'Authorization': self.auth_header,
+                    'Accept': 'application/json',
+                },
+                json={'link': {
+                    'ticket_id': str(ticket_id),
+                    'issue_id': issue_id,
+                    'issue_key': issue_key,
+                }},
+                timeout=30,
+            )
+        except _requests.RequestException as e:
+            # The request may have reached Zendesk, and may still be running
+            # there, so an immediate retry could create a second link.
+            raise Exception(
+                f"Linking ticket {ticket_id} to {issue_key} may or may not have "
+                f"succeeded: the request failed with {type(e).__name__}: {e}. "
+                f"Do not retry right away. Wait a minute, then check with "
+                f"get_jira_links, and call again only if the link is missing."
+            ) from e
+        if response.status_code not in (200, 201):
+            raise Exception(
+                f"Failed to link ticket {ticket_id} to {issue_key}: "
+                f"HTTP {response.status_code} {response.text[:200]}"
+            )
+        # The link was created. A body that is not the expected JSON object
+        # must not turn that into a reported failure.
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        link = body.get('link') if isinstance(body, dict) else None
+        if not isinstance(link, dict):
+            link = {}
+        return {
+            'created': True,
+            'link_id': link.get('id'),
+            'ticket_id': ticket_id,
+            # The normalized values that were sent, so both paths agree.
+            'issue_key': issue_key,
+            'issue_id': issue_id,
+            'message': f"Linked ticket {ticket_id} to {issue_key}.",
         }

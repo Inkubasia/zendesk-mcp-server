@@ -314,3 +314,43 @@ Notes:
   "Jira Integration V2", whose links live under
   `/api/v2/integrations/jira/{external_id}/links`. The older
   `GET /api/services/jira/links` lists the same links but is deprecated.
+
+### link_jira_issue
+
+Associate an existing Jira issue with an existing Zendesk ticket, in either creation order.
+
+The link is written to the same Zendesk Jira integration store that `get_jira_links`
+reads, so it appears in the ticket's sidebar and in the Jira issue's Zendesk panel.
+
+Idempotent for calls made one after another: calling twice with the same arguments
+leaves one link and does not error. Two calls at the same moment can both create a
+link. If the ticket already has a link that matches only the key or only the numeric
+id, the call is refused rather than duplicated.
+
+**Linking is off until you allow Jira projects.** Set `ZENDESK_JIRA_PROJECTS` to a
+comma-separated list of project keys (e.g. `ABC,OPS`). With it unset, every call is
+refused. A link makes the ticket visible from the Jira issue's Zendesk panel.
+
+The allowlist checks the project in `issue_key` only, so treat it as a guard against
+mistakes, not a security boundary. Zendesk also stores `issue_id`, and the server
+cannot confirm that the id belongs to the key: an allowed key paired with another
+project's id is accepted. The caller must look the id up in Jira itself, never take
+one from ticket text. Requires the server's Zendesk user to be an admin.
+
+- Input:
+  - `ticket_id` (integer): The Zendesk ticket to link
+  - `issue_key` (string): Jira issue key, e.g. `ABC-123`
+  - `issue_id` (string or integer): Jira's immutable numeric issue id
+
+**This server holds no Jira credentials and cannot verify the issue exists.** Zendesk
+stores whatever it is given — a wrong `issue_id` produces a silently broken link — so
+resolve `issue_key` to its numeric id with a Jira tool and confirm the issue first.
+Nothing here reads or modifies the Jira issue itself.
+
+There is deliberately no unlink tool. To remove a link, use the Jira panel in the
+Zendesk ticket sidebar, or call the API directly with a `link_id` from `get_jira_links`:
+
+```
+curl -u "$ZENDESK_EMAIL/token:$ZENDESK_API_KEY" -X DELETE \
+  "https://$ZENDESK_SUBDOMAIN.zendesk.com/api/services/jira/links/{link_id}"
+```
